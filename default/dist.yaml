@@ -1,0 +1,50 @@
+origin:
+  id: debian
+  codename: trixie
+  
+packagers:
+  apt:
+    sources:
+      multimedia:
+        Types: deb
+        URIs: https://www.deb-multimedia.org
+        Suites: stable
+        Components: main non-free
+        Signed-By: /usr/share/keyrings/deb-multimedia-keyring.pgp
+        Enabled: yes
+      backports:
+        Types: deb deb-src
+        URIs: http://deb.debian.org/debian
+        Suites: trixie-backports
+        Components: main
+        Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+        Enabled: yes
+  flatpak:
+    enabled: yes
+    sources:
+      flathub:
+        name: flathub
+        options: --system
+        url: https://dl.flathub.org/repo/flathub.flatpakrepo
+  bob:
+    enabled: yes
+  uv:
+    enabled: no
+  npm:
+    enabled: no
+
+toolchain:
+  doc: Essential tools for building programs from source
+  apt:
+    - git
+    - build-essential
+    - pkg-config
+    - meson
+    - sbcl
+  bob:
+    - zig=0.13.0
+  tasks:
+    - rust_toolchain
+
+  
+  

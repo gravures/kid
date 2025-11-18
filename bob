@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+#
+# BoB :: Bash Obvious Builder
+#
+# TODO: check for installer that sets BUILD_DEPS with base toolchain
+#       package to prevent their removal
+# TODO: list package with stats for bobs
+# TODO: print what will be installed as dependencies
+#       before asking password for apt
+# FIXME: schell check SCRIPT_DIR
+# shellcheck shell=bash
+
+# bashlib
+source ./libs/bashlib/bashlib.sh
+source ./libs/bashlib/bashlib/file.sh
+source ./libs/bashlib/bashlib/string.sh
+source ./libs/bashlib/bashlib/scm.sh
+source ./libs/bashlib/bashlib/array.sh
+
+# common functions
+source ./libs/commons.sh
+
+SCRIPT_NAME=bob
+BOB_REPOS_DIR=${BOB_REPOS_DIR:-"$HOME/.bob/repos"}
+USER_REQUESTED_VERSION=${3}
+
+################################################
+# Bob Package Installer Interface
+source ./packages/__interface__.sh
+
+################################################
+# TOP LEVEL FUNCTIONS: should not be overwritten
+# by installer implementations.
+#
+
+# Echo the name of the project given the repository URL
+project() { basename -s.git "$1"; }
+
+# Echo the directory of the project given the repository URL
+project_dir() { echo "$BOB_REPOS_DIR/$(project "$1")"; }
+
+# Looks for a release target.
+#
+# Search is done for the current repository,
+# no need to pass any reference to it.
+#
+# Args:
+#   (1): a regex bash pattern a target should match
+#        to be include in the output (eg: linux_amd64).
+#   (2): an optional regex bash pattern that should
+#        exclude a target from the output.
+#
+# Output:
+#   the resulting filtered list if any.
+#
+# Returns:
+#   error code 1 if nothing was found.
+function find_github_release_target() {
+  local pattern=${1:? missing <pattern> parameter}
+  local exclude_pattern=${2}
+  local assets target_url
+
+  if [[ -n $VERSION_TAG ]]; then
+    assets=$(github::assets "$REPO" "$VERSION_TAG")
+  else
+    assets=$(github::last_assets "$REPO")
+  fi
+
+  target_url=$(str::filter_url "$assets" "$pattern" "$exclude_pattern")
+
+  if [[ -z "$target_url" ]]; then
+    _error "no asset matching <$pattern> pattern found at <$REPO>"
+    exit 1
+  fi
+  echo "$target_url"
+}
+
+# Checkout a release target.
+#
+# Download in current working directory a remote release
+# target specified as an url. Should be called inside
+# the project directory.
+#
+# Args:
+#   (1) - target url
+#   (2) - keyword <clean> to clean the project directory
+#         first or <no>.
+#   (3) - if set to false, download only, otherwise
+#         download and unroll the archive.
+function checkout_release_target() {
+  local target_url=${1:?missing <url> argument}
+  local clean=${2:?missing <clean> argument}
+  local unroll=${3:-true}
+
+  # clean project directory
+  if [[ $clean == "clean" ]]; then
+    for filename in "$(project_dir $REPO)"/*; do
+      [ -f "$filename" ] && rm "$filename"
+      [ -d "$filename" ] && rm -r "$filename"
+    done
+  fi
+
+  if [[ $unroll == false ]]; then
+    say "downloading <$target_url> ..."
+    wget "$target_url"
+  else
+    say "downloading and unrolling <$target_url> ..."
+    unroll "$target_url"
+  fi
+}
+
+##
+#
+function project_last_version() {
+  local version versions
+
+  if [ ! -v VERSION_TAG ]; then
+    say "looking for latest release version..."
+
+    versions=$(list_versions)
+    while IFS= read -r line; do
+      version=$(version::parse "$line")
+      if [[ -n $version ]]; then
+        VERSION_TAG=$line
+        break
+      fi
+    done < <(printf '%s\n' "$versions")
+  fi
+}
+
+##
+#
+function need_update() {
+  local vers repo_vers
+
+  vers=$(get_version $PROGRAM)
+
+  if [[ $? -eq 1 ]]; then
+    say "program $PROGRAM is not installed"
+    return 2
+  fi
+
+  say "found installed version $vers"
+
+  project_last_version
+  repo_vers=$(version::parse "$VERSION_TAG")
+  version::compare "$vers" "$repo_vers"
+
+  if [[ $? -eq 2 ]]; then
+    say "new version available: $repo_vers"
+    return 0
+  fi
+
+  say "latest version on repo is $repo_vers"
+  say "actual version is already the latest"
+  return 1
+}
+
+##
+#
+function install_dependencies() {
+  if [ ${#BUILD_DEPS[@]} -gt 0 ]; then
+    say "Installing project's build dependencies..."
+    # shellcheck disable=SC2046
+    sudo apt install $(array::join BUILD_DEPS)
+  fi
+
+  if [ ${#RUNTIME_DEPS[@]} -gt 0 ]; then
+    say "Installing project's runtime dependencies..."
+    # shellcheck disable=SC2046
+    sudo apt install $(array::join RUNTIME_DEPS)
+  fi
+}
+
+##
+#
+function get_project_sources() {
+  local pdir
+
+  pdir="$(project_dir $REPO)"
+  mkdir -p "$pdir" || exit 1
+
+  if ! git::is_repo "$pdir"; then
+    say "getting project's sources"
+    (cd "$BOB_REPOS_DIR" && clone $REPO "$(project $REPO)")
+  fi
+}
+
+##
+#
+function reset_project_sources() {
+  say "reset project's sources"
+  (cd "$(project_dir $REPO)" && reset)
+}
+
+##
+#
+function target_project_version() {
+  if [[ -n $USER_REQUESTED_VERSION ]]; then
+    VERSION_TAG=$USER_REQUESTED_VERSION
+  else
+    project_last_version
+  fi
+  say "targeting sources at version <$VERSION_TAG>..."
+  get_project_sources
+  (cd "$(project_dir $REPO)" && checkout "$VERSION_TAG")
+  if [ $? -gt 0 ]; then
+    say "checkout for version <$VERSION_TAG> failed"
+    say "maybe you could try specifying another version tag with:"
+    say "  $SCRIPT_NAME install $PROGRAM <version>"
+    return 1
+  fi
+}
+
+##
+#
+function ensure_toolchain() {
+  if [[ $TOOLCHAIN != undefined ]]; then
+    for file in "$(scriptdir)"/dist/packages/*; do
+      name=$(basename "$file")
+      case $name in
+      "toolchain_${TOOLCHAIN}.sh")
+        source "$file"
+        break
+        ;;
+      *) continue ;;
+      esac
+    done
+  fi
+}
+
+##
+#
+function setup_project() {
+  ensure_toolchain &&
+    install_dependencies &&
+    say "configuring $(project $REPO)..."
+  (cd "$(project_dir $REPO)" || exit 1 && configure)
+}
+
+##
+#
+function build_project() {
+  say "building $(project $REPO) from sources..."
+  (cd "$(project_dir $REPO)" || exit 1 && build)
+}
+
+##
+#
+function clean_project() {
+  say "cleaning $(project $REPO) build directory..."
+  (cd "$(project_dir $REPO)" || exit 1 && clean)
+
+  if [ ${#BUILD_DEPS[@]} -gt 0 ]; then
+    say "uninstalling build's dependencies..."
+    # shellcheck disable=SC2046
+    sudo apt remove $(array::join BUILD_DEPS)
+    sudo apt autoclean
+  fi
+}
+
+##
+#
+function is_system_package() {
+  dpkg -V "$PROGRAM" 2>/dev/null
+  return $?
+}
+
+##
+#
+function finish_project() {
+  say "finishing installation..."
+  (cd "$(project_dir $REPO)" || exit 1 && finish)
+}
+
+##
+#
+function install_project() {
+  say "installing $(project $REPO)..."
+  (cd "$(project_dir $REPO)" || exit 1 && install)
+}
+
+##
+#
+function uninstall_project() {
+  say "uninstalling $(project $REPO)..."
+  (cd "$(project_dir $REPO)" || exit 1 && uninstall)
+}
+
+##
+#
+function main() {
+  local command=${1}
+
+  case $command in
+  check)
+    say "checking $PROGRAM status..."
+    need_update
+    exit 0
+    ;;
+  versions)
+    need_update
+    say "listing known versions:"
+    if ! list_versions; then
+      say "no releases versions tag found."
+    fi
+    exit 0
+    ;;
+  update)
+    vers="$(get_version $PROGRAM)"
+    if [ $? -eq 0 ]; then
+      if need_update; then
+        if is_system_package; then
+          say "a version of $PROGRAM is installed by the system package manager."
+          say "consider uninstalling this version of $PROGRAM."
+          read -rp "continue with update ? [y/N]: " confirm
+          if [[ $confirm != [yY] ]]; then exit 0; fi
+        fi
+
+        say "proceeding with update of $PROGRAM..."
+        # reset_project_sources
+        target_project_version &&
+          setup_project &&
+          build_project &&
+          install_project &&
+          clean_project &&
+          finish_project
+      fi
+    else
+      say "program $PROGRAM is not installed"
+      say "run <$SCRIPT_NAME install $PROGRAM> to install it."
+      exit 1
+    fi
+    ;;
+  install)
+    vers="$(get_version $PROGRAM)"
+    if [ $? -eq 0 ]; then
+      # an installed version is found
+      if need_update; then
+        if is_system_package; then
+          say "$PROGRAM was installed with the system package manager."
+          read -rp "continue with custom installation ? [y/N]: " confirm
+          if [[ $confirm != [yY] ]]; then
+            exit 0
+          else
+            say "consider uninstalling the system version of $PROGRAM."
+          fi
+        else
+          if [[ -z $USER_REQUESTED_VERSION ]]; then
+            say "run <$SCRIPT_NAME update $PROGRAM> to install the latest version"
+            exit 1
+          fi
+        fi
+      else
+        # no update needed
+        if [[ -z $USER_REQUESTED_VERSION ]]; then
+          exit 1
+        fi
+      fi
+    fi
+
+    say "proceeding with installation of $PROGRAM..."
+
+    get_project_sources &&
+      target_project_version &&
+      setup_project &&
+      build_project &&
+      install_project &&
+      clean_project &&
+      finish_project
+    ;;
+  reinstall)
+    vers="$(get_version $PROGRAM)"
+    if [ $? -eq 0 ]; then
+      USER_REQUESTED_VERSION=$vers
+      main remove && main install
+    else
+      exit 1
+    fi
+    ;;
+  remove)
+    if get_version $PROGRAM; then
+      if uninstall_project; then
+        say "program $PROGRAM is now uninstalled"
+      else
+        say "something goes wrong with package removal!"
+        exit 1
+      fi
+    else
+      say "program $PROGRAM is not installed"
+      exit 1
+    fi
+    ;;
+  *)
+    usage
+    ;;
+  esac
+}
+
+##
+#
+function usage() {
+  echo Bob, The Bash Obvious Builder
+  echo "   $SCRIPT_NAME repos directory: $BOB_REPOS_DIR"
+  echo
+  echo "usage: $SCRIPT_NAME <command> <package> [version]"
+  echo
+  echo "valid commands are:"
+  echo "   check"
+  echo "   install ... [version]"
+  echo "   update"
+  echo "   remove"
+  echo "   versions"
+}
+
+##
+# MAIN ENTRY POINT
+USER_COMMAND=${1}
+USER_REQUESTED_PACKAGE=${2}
+USER_REQUESTED_VERSION=${3}
+
+if [ -z "$USER_COMMAND" ] || [ -z "$USER_REQUESTED_PACKAGE" ]; then
+  usage
+  exit 0
+fi
+
+# looks for a package installer
+for file in "$(scriptdir)"/packages/*; do
+  name=$(basename "$file")
+  case $name in
+  "install_${USER_REQUESTED_PACKAGE}.sh")
+    installer=$file
+    break
+    ;;
+  *) continue ;;
+  esac
+done
+
+if [ -z "$installer" ]; then
+  echo "installer not found for $USER_REQUESTED_PACKAGE"
+  exit 1
+fi
+
+# shellcheck source=/dev/null
+source "$installer"
+main "$USER_COMMAND"
